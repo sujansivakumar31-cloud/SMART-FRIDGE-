@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Fridge Scanner</title>
+<!-- Host this file over HTTPS (GitHub Pages / Netlify) or the phone camera will be blocked. -->
+<style>
+:root{--ink:#0E2A2B;--bg:#EEF3F1;--card:#fff;--line:#C9D6D2;--accent:#0F766E;--on:#fff;--warn:#B45309;--bad:#B91C1C;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--ink:#E6F1EE;--bg:#0C1B1C;--card:#13292B;--line:#264245;--accent:#2DD4BF;--on:#062320;--warn:#F59E0B;--bad:#F87171;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:520px;padding:16px 16px 40px;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:1.5rem;margin:4px 0 2px}
+h2{font-size:1.05rem;margin:0 0 10px}
+.sub{margin:0 0 14px;opacity:.75}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:.9rem;margin:10px 0 4px;opacity:.85}
+input{width:100%;padding:11px;border:1px solid var(--line);border-radius:10px;background:transparent;color:inherit;font:inherit}
+button,.btn{display:block;width:100%;margin-top:10px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:var(--on);font:600 1rem system-ui;text-align:center;cursor:pointer}
+button.alt,.btn.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:focus-visible,.btn:focus-within,input:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+#reader{border:2px solid var(--accent);border-radius:14px;overflow:hidden;min-height:60px}
+#stat{display:inline-block;font-size:.85rem;padding:2px 10px;border-radius:99px;border:1px solid var(--line)}
+#stat.on{border-color:var(--accent);color:var(--accent)}
+#msg{min-height:1.4em;margin:6px 0 0;color:var(--warn);font-weight:600}
+.code{font-variant-numeric:tabular-nums;opacity:.8}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid var(--line)}
+li:first-child{border-top:0}
+li span.n{flex:1}
+li b.ok{color:var(--accent)} li b.soon{color:var(--warn)} li b.bad{color:var(--bad)}
+li button{width:auto;margin:0;padding:6px 10px;font-size:.85rem}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<h1>Smart Fridge Scanner</h1>
+<p class="sub">Scan the barcode, photograph the printed date, send it to the fridge. <span id="stat">offline</span></p>
+
+<section>
+  <label for="fid">Fridge ID (same as in the ESP32 code)</label>
+  <input id="fid" autocomplete="off" placeholder="myfridge-4821">
+  <button id="conn" class="alt">Connect</button>
+</section>
+
+<section>
+  <h2>1. Scan the barcode</h2>
+  <div id="reader"></div>
+  <button id="scan">Start camera</button>
+  <p class="code" id="code"></p>
+  <label for="name">Product name</label>
+  <input id="name" maxlength="15" placeholder="e.g. MILK">
+</section>
+
+<section>
+  <h2>2. Read the expiry date</h2>
+  <label class="btn" for="shot">Photograph the date on the pack</label>
+  <input id="shot" type="file" accept="image/*" capture="environment">
+  <label for="exp">Expiry date (check it matches the pack)</label>
+  <input id="exp" type="date">
+  <label for="days">Or days of shelf life from today</label>
+  <input id="days" type="number" min="1" max="730" placeholder="e.g. 5">
+</section>
+
+<section>
+  <button id="send">3. Send to fridge</button>
+  <p id="msg" role="status"></p>
+</section>
+
+<section>
+  <h2>In your fridge</h2>
+  <ul id="list"><li>Not connected yet.</li></ul>
+</section>
+
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.0/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.3.4/dist/mqtt.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const msg = t => $('msg').textContent = t;
+let mq, base, scanner, items = [];
+
+try { $('fid').value = localStorage.getItem('fid') || ''; } catch (e) {}
+
+// ---------- link to the fridge ----------
+function connect() {
+  const id = $('fid').value.trim();
+  if (!id) return msg('Enter your fridge ID first.');
+  try { localStorage.setItem('fid', id); } catch (e) {}
+  base = 'smartfridge/' + id;
+  if (mq) mq.end(true);
+  mq = mqtt.connect('wss://broker.hivemq.com:8884/mqtt');
+  mq.on('connect', () => { setStat(true); mq.subscribe(base + '/list'); });
+  mq.on('close', () => setStat(false));
+  mq.on('message', (t, m) => { try { items = JSON.parse(m.toString()); renderList(); } catch (e) {} });
+}
+function setStat(on) { $('stat').textContent = on ? 'connected' : 'offline'; $('stat').className = on ? 'on' : ''; }
+$('conn').onclick = connect;
+if ($('fid').value) connect();
+
+// ---------- 1. barcode ----------
+$('scan').onclick = async () => {
+  const F = Html5QrcodeSupportedFormats;
+  scanner = scanner || new Html5Qrcode('reader', { formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128], verbose: false });
+  try {
+    await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 140 } }, onCode, () => {});
+    msg('');
+  } catch (e) { msg('Camera blocked. Open this page over HTTPS and allow camera access.'); }
+};
+async function onCode(code) {
+  try { await scanner.stop(); } catch (e) {}
+  $('code').textContent = 'Barcode ' + code;
+  try {
+    const r = await fetch('https://world.openfoodfacts.org/api/v2/product/' + code + '.json?fields=product_name,brands');
+    const j = await r.json();
+    const n = j.product && (j.product.product_name || j.product.brands);
+    if (n) { $('name').value = n.toUpperCase().slice(0, 15); msg('Found: ' + n); return; }
+  } catch (e) {}
+  msg('Product not in the database. Type the name.');
+}
+
+// ---------- 2. expiry date (OCR) ----------
+const MON = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+function findDate(text) {
+  const t = text.toUpperCase(), out = [];
+  const add = (d, m, y) => {
+    d = +d; m = +m; y = +y; if (y < 100) y += 2000;
+    if (m < 1 || m > 12 || y < 2020 || y > 2045) return;
+    const dim = new Date(y, m, 0).getDate();
+    if (!d) d = dim;                       // month + year only: use last day of month
+    if (d > dim) return;
+    out.push(new Date(y, m - 1, d));
+  };
+  for (const m of t.matchAll(/(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{2,4})/g)) add(m[1], m[2], m[3]);
+  for (const m of t.matchAll(/(?:(\d{1,2})\s*[\/\-. ]?\s*)?(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*[\s\/\-.,']*(\d{2,4})/g)) add(m[1] || 0, MON[m[2]], m[3]);
+  for (const m of t.matchAll(/\b(\d{1,2})\s*[\/\-.]\s*(20\d{2})\b/g)) add(0, m[1], m[2]);
+  if (!out.length) return '';
+  const x = out.sort((a, b) => b - a)[0];   // latest date on the pack = expiry (earlier ones are mfg / packed)
+  return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0');
+}
+$('shot').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  msg('Reading the date, please wait...');
+  try {
+    const img = await createImageBitmap(f), s = Math.min(1, 1600 / img.width);
+    const c = document.createElement('canvas'); c.width = img.width * s; c.height = img.height * s;
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const { data } = await Tesseract.recognize(c, 'eng');
+    const d = findDate(data.text);
+    if (d) { $('exp').value = d; $('days').value = ''; msg('Read ' + d + '. Check it against the pack.'); }
+    else msg('No date found. Retake closer with good light, or pick the date.');
+  } catch (err) { msg('Could not read the photo. Pick the date by hand.'); }
+  e.target.value = '';
+};
+$('days').oninput = () => {
+  const n = +$('days').value; if (!n) return;
+  const d = new Date(); d.setDate(d.getDate() + n);
+  $('exp').value = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+};
+
+// ---------- 3. send ----------
+$('send').onclick = () => {
+  const n = $('name').value.trim(), e = $('exp').value;
+  if (!mq || !mq.connected) return msg('Connect to your fridge first.');
+  if (!n || !e) return msg('Add a product name and an expiry date.');
+  const [y, m, d] = e.split('-').map(Number);
+  mq.publish(base + '/cmd', JSON.stringify({ n, y, m, d }));
+  msg(n + ' sent to the fridge.');
+  $('name').value = ''; $('exp').value = ''; $('days').value = ''; $('code').textContent = '';
+};
+
+// ---------- list ----------
+function renderList() {
+  const ul = $('list'); ul.textContent = '';
+  if (!items.length) { const li = document.createElement('li'); li.textContent = 'No items yet.'; ul.append(li); return; }
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  items.forEach((it, i) => {
+    const left = Math.round((new Date(it.y, it.m - 1, it.d) - today) / 864e5);
+    const li = document.createElement('li'), n = document.createElement('span'), b = document.createElement('b'), x = document.createElement('button');
+    n.className = 'n'; n.textContent = String(it.n);                 // textContent: names come from a public broker
+    b.className = left < 0 ? 'bad' : left <= 2 ? 'soon' : 'ok';
+    b.textContent = left < 0 ? 'expired' : left + (left === 1 ? ' day' : ' days');
+    x.className = 'alt'; x.textContent = 'Remove';
+    x.onclick = () => mq.publish(base + '/cmd', JSON.stringify({ del: i }));
+    li.append(n, b, x); ul.append(li);
+  });
+}
+</script>
+</body>
+</html>
